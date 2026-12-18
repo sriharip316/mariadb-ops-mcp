@@ -111,10 +111,10 @@ CREATE TABLE mariadb_servers (
    - Version check: `VERSION()` must contain `-MariaDB` and parse as `>= 10.6.0`; otherwise fail with `UNSUPPORTED_VERSION`.
    - Galera check: `@@wsrep_on` exists on all standard MariaDB 10.6–11.8 builds (`OFF` when disabled). If `@@wsrep_on = 1` (`ON`), refuse with `TOOL_NOT_APPLICABLE` (`"Galera cluster nodes are not supported by mariadb-ops-mcp"`).
    - Live role classification (`meta.resolved_role`):
-     - `SHOW ALL REPLICAS STATUS` returns ≥ 1 row → `REPLICA` (even if `@@read_only = 0`, in which case a warning is emitted that the replica is writable).
+     - `SHOW ALL REPLICAS STATUS` returns ≥ 1 row with a live replication thread (`Slave_IO_Running` = `Yes`/`Connecting` or `Slave_SQL_Running` = `Yes`) → `REPLICA` (even if `@@read_only = 0`, in which case a warning is emitted that the replica is writable). A channel row survives `STOP REPLICA` with both threads `No`, so a configured-but-stopped channel alone does not make a node a replica.
      - `d.mode = 'standalone'` and `@@read_only = 0` → `STANDALONE` (`@@read_only = 1` emits a read-only standalone warning, still `STANDALONE`).
-     - `d.mode = 'primary_replica'` and `@@read_only = 1` with 0 replica rows → `REPLICA` (with a warning that no active replication channel was reported by `SHOW ALL REPLICAS STATUS`).
-     - `d.mode = 'primary_replica'` and `@@read_only = 0` with 0 replica rows → `PRIMARY`.
+     - `d.mode = 'primary_replica'` and `@@read_only = 1` with no live replication thread → `REPLICA` (with a warning that no active replication channel was reported by `SHOW ALL REPLICAS STATUS`).
+     - `d.mode = 'primary_replica'` and `@@read_only = 0` with no live replication thread → `PRIMARY` (with a warning when stopped replica channels remain configured, e.g. a replica promoted manually with `STOP REPLICA`).
 5. **Connection Routing:**
    - **Node-scoped tools (12 of 13 tools)** (`resolve_server_topology`, `get_server_status`, `get_server_variables`, `get_innodb_status`, `get_replication_status`, `get_processlist`, `get_lock_waits`, `get_top_statements`, `list_databases`, `list_tables`, `get_table_stats`, `get_index_stats`) connect directly to `(s.fqdn, s.port)` to inspect the exact requested `server_name`.
    - **Role-routed tool (`explain_query`):**

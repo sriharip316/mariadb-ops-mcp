@@ -64,6 +64,31 @@ func TestGetReplicationStatus(t *testing.T) {
 		}
 	})
 
+	t.Run("hand-promoted replica reports PRIMARY, not its stopped channel", func(t *testing.T) {
+		rig, promoted, _ := newPromotedReplicaRig(t)
+		expectProbe(promoted, false, "No", "No")
+		promoted.ExpectQuery("SHOW BINLOG STATUS").
+			WillReturnRows(sqlmock.NewRows([]string{"File", "Position", "Binlog_Do_DB"}).
+				AddRow("mariadb-bin.000014", "98765", ""))
+		promoted.ExpectQuery("SELECT COALESCE\\(@@gtid_binlog_pos").
+			WillReturnRows(sqlmock.NewRows([]string{"gb", "gc"}).AddRow("0-1-42", "0-1-42"))
+		promoted.ExpectQuery("SELECT ID, USER, HOST, COMMAND").
+			WillReturnRows(sqlmock.NewRows([]string{"ID", "USER", "HOST", "COMMAND", "STATE", "TIME"}).
+				AddRow(55, "repl", "db-01:44000", "Binlog Dump", "Sending", 10))
+
+		res, env, _ := rig.runner.GetReplicationStatus(t.Context(), nil, GetReplicationStatusInput{ServerName: "db-02"})
+		if res.IsError {
+			t.Fatalf("unexpected err: %+v", env)
+		}
+		out := decodeEnvelopeData[GetReplicationStatusOutput](t, env)
+		if out.Role != cmdb.RolePrimary || out.Primary == nil || out.Primary.File != "mariadb-bin.000014" || len(out.Channels) != 0 {
+			t.Fatalf("expected primary info without stopped channels, got %+v", out)
+		}
+		if err := promoted.ExpectationsWereMet(); err != nil {
+			t.Fatal(err)
+		}
+	})
+
 	t.Run("primary partial failures emit warnings", func(t *testing.T) {
 		rig := newTestRig(t)
 		rig.mock.ExpectQuery("SHOW BINLOG STATUS").

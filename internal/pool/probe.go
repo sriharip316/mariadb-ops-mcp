@@ -4,6 +4,7 @@ import (
 	"context"
 	"database/sql"
 	"fmt"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -99,8 +100,12 @@ func Probe(ctx context.Context, db *sql.DB, deploymentMode string, maxTimeMS, ov
 		res.ReplicaChannels = channels
 	}
 
+	// SHOW ALL REPLICAS STATUS keeps a row for a channel after STOP REPLICA, so only
+	// a live replication thread makes the node a REPLICA.
+	hasLiveChannel := slices.ContainsFunc(res.ReplicaChannels, channelRunning)
+
 	switch {
-	case len(res.ReplicaChannels) >= 1:
+	case hasLiveChannel:
 		res.LiveRole = cmdb.RoleReplica
 		if !readOnly {
 			res.Warnings = append(res.Warnings, "replica reports @@read_only = 0 (writable replica)")
@@ -115,9 +120,21 @@ func Probe(ctx context.Context, db *sql.DB, deploymentMode string, maxTimeMS, ov
 		res.Warnings = append(res.Warnings, "replica reports @@read_only = 1 with no active replication channel in SHOW ALL REPLICAS STATUS")
 	default:
 		res.LiveRole = cmdb.RolePrimary
+		if len(res.ReplicaChannels) > 0 {
+			res.Warnings = append(res.Warnings, "replica channels configured but no replication thread is running; @@read_only = 0, treating as PRIMARY")
+		}
 	}
 
 	return res, nil
+}
+
+// channelRunning reports whether any replication thread on ch is live. MariaDB
+// reports Slave_IO_Running as Yes, No or Connecting and Slave_SQL_Running as Yes
+// or No; an unrecognised state does not count as live.
+func channelRunning(ch ReplicaChannel) bool {
+	ioRunning := strings.ToLower(strings.TrimSpace(ch.IORunning))
+	sqlRunning := strings.ToLower(strings.TrimSpace(ch.SQLRunning))
+	return ioRunning == "yes" || ioRunning == "connecting" || sqlRunning == "yes"
 }
 
 // ParseMariaDBVersion checks for '-MariaDB' and extracts major.minor.patch.

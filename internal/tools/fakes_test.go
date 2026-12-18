@@ -184,6 +184,42 @@ func newTestRig(t *testing.T, overrides ...func(k string) (string, bool)) *testR
 	return rig
 }
 
+// newPromotedReplicaRig replaces the fake probe with the real pool.Probe on a
+// deployment where db-02 was promoted by hand: it is writable and STOP REPLICA
+// left its channel configured, while db-01 is now its read-only replica.
+func newPromotedReplicaRig(t *testing.T) (*testRig, sqlmock.Sqlmock, sqlmock.Sqlmock) {
+	t.Helper()
+	rig := newTestRig(t)
+	rig.runner.probe = pool.Probe
+	rig.resolver.target.FQDN = "db-02.corp.local"
+
+	promotedDB, promotedMock, err := sqlmock.New()
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = promotedDB.Close() })
+	replicaDB, replicaMock, err := sqlmock.New()
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = replicaDB.Close() })
+
+	rig.pools.dbs["db-02.corp.local:3306"] = promotedDB
+	rig.pools.dbs["db-01.corp.local:3306"] = replicaDB
+	rig.pools.defaultDB = nil
+	return rig, promotedMock, replicaMock
+}
+
+// expectProbe queues the two live-probe statements for one node.
+func expectProbe(mock sqlmock.Sqlmock, readOnly bool, ioRunning, sqlRunning string) {
+	mock.ExpectQuery("SELECT VERSION").
+		WillReturnRows(sqlmock.NewRows([]string{"VERSION()", "@@read_only", "@@wsrep_on", "@@performance_schema", "@@userstat"}).
+			AddRow("11.4.12-MariaDB", readOnly, false, true, false))
+	mock.ExpectQuery("SHOW ALL REPLICAS STATUS").
+		WillReturnRows(sqlmock.NewRows([]string{"Connection_name", "Master_Host", "Master_Port", "Slave_IO_Running", "Slave_SQL_Running", "Seconds_Behind_Master"}).
+			AddRow("main", "db-01.corp.local", 3306, ioRunning, sqlRunning, nil))
+}
+
 func decodeEnvelopeData[T any](t *testing.T, env envelope.Envelope) T {
 	t.Helper()
 	raw, err := json.Marshal(env.Data)

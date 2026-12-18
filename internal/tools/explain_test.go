@@ -67,6 +67,73 @@ func TestExplainQueryValidations(t *testing.T) {
 	}
 }
 
+func TestExplainQueryHandPromotedReplica(t *testing.T) {
+	t.Run("prod analyze skips the promoted node for the live replica", func(t *testing.T) {
+		rig, promoted, replica := newPromotedReplicaRig(t)
+		expectProbe(promoted, false, "No", "No")
+		expectProbe(replica, true, "Yes", "Yes")
+		replica.ExpectQuery("ANALYZE FORMAT=JSON SELECT 1").
+			WillReturnRows(sqlmock.NewRows([]string{"ANALYZE"}).AddRow(sampleExplainPlan))
+
+		res, env, _ := rig.runner.ExplainQuery(t.Context(), nil, ExplainQueryInput{
+			ServerName: "db-02",
+			SQL:        "SELECT 1",
+			Verbosity:  "analyze",
+		})
+		if res.IsError || env.Meta.FQDN != "db-01.corp.local" || env.Meta.ResolvedRole == nil || *env.Meta.ResolvedRole != cmdb.RoleReplica {
+			t.Fatalf("expected analyze to run on the live replica db-01, got fqdn=%s status=%s role=%v error=%+v",
+				env.Meta.FQDN, env.Status, env.Meta.ResolvedRole, env.Error)
+		}
+		if err := promoted.ExpectationsWereMet(); err != nil {
+			t.Fatal(err)
+		}
+		if err := replica.ExpectationsWereMet(); err != nil {
+			t.Fatal(err)
+		}
+	})
+
+	t.Run("target_primary needs confirm_prod_execution on the promoted node", func(t *testing.T) {
+		rig, promoted, replica := newPromotedReplicaRig(t)
+		tp, confirm := true, true
+		expectProbe(promoted, false, "No", "No")
+
+		_, env, _ := rig.runner.ExplainQuery(t.Context(), nil, ExplainQueryInput{
+			ServerName:    "db-02",
+			SQL:           "SELECT 1",
+			Verbosity:     "analyze",
+			TargetPrimary: &tp,
+		})
+		if env.Status != envelope.StatusBlocked || env.Error == nil || env.Error.Code != envelope.ErrGuardrailBlocked {
+			t.Fatalf("expected GUARDRAIL_BLOCKED on the promoted node, got status=%s error=%+v", env.Status, env.Error)
+		}
+
+		// Confirmed, the promoted node is reachable as the PRIMARY.
+		expectProbe(promoted, false, "No", "No")
+		promoted.ExpectQuery("ANALYZE FORMAT=JSON SELECT 1").
+			WillReturnRows(sqlmock.NewRows([]string{"ANALYZE"}).AddRow(sampleExplainPlan))
+		res, env, _ := rig.runner.ExplainQuery(t.Context(), nil, ExplainQueryInput{
+			ServerName:           "db-02",
+			SQL:                  "SELECT 1",
+			Verbosity:            "analyze",
+			TargetPrimary:        &tp,
+			ConfirmProdExecution: &confirm,
+		})
+		if res.IsError || env.Meta.FQDN != "db-02.corp.local" || env.Meta.ResolvedRole == nil || *env.Meta.ResolvedRole != cmdb.RolePrimary {
+			t.Fatalf("expected confirmed analyze on the promoted node as PRIMARY, got fqdn=%s status=%s role=%v error=%+v",
+				env.Meta.FQDN, env.Status, env.Meta.ResolvedRole, env.Error)
+		}
+		if len(env.Warnings) != 1 || !strings.Contains(env.Warnings[0], "no replication thread is running") {
+			t.Fatalf("expected the stale replica configuration warning, got %v", env.Warnings)
+		}
+		if err := promoted.ExpectationsWereMet(); err != nil {
+			t.Fatal(err)
+		}
+		if err := replica.ExpectationsWereMet(); err != nil {
+			t.Fatal(err)
+		}
+	})
+}
+
 func TestExplainQueryRoutingAndExecution(t *testing.T) {
 	t.Run("routes via ro_endpoint to replica with isolated db_name", func(t *testing.T) {
 		rig := newTestRig(t)

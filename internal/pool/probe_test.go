@@ -2,7 +2,9 @@ package pool
 
 import (
 	"context"
+	"database/sql/driver"
 	"errors"
+	"strings"
 	"testing"
 
 	"github.com/DATA-DOG/go-sqlmock"
@@ -77,5 +79,64 @@ func TestProbeAdditionalModesAndErrors(t *testing.T) {
 		if _, _, _, ok := ParseMariaDBVersion(bad); ok {
 			t.Fatalf("expected ParseMariaDBVersion(%q) to fail", bad)
 		}
+	}
+}
+
+// A channel row survives STOP REPLICA, so only a live replication thread makes a
+// node a REPLICA; a writable node whose channels are all stopped is a PRIMARY.
+func TestProbeStoppedReplicaChannels(t *testing.T) {
+	statusCols := []string{"Connection_name", "Master_Host", "Master_Port", "Slave_IO_Running", "Slave_SQL_Running", "Seconds_Behind_Master"}
+	cases := []struct {
+		name     string
+		readOnly int
+		channels [][]driver.Value
+		wantRole string
+		wantWarn string
+	}{
+		{"writable, threads stopped", 0, [][]driver.Value{{"main", "db-01.corp.local", 3306, "No", "No", nil}}, cmdb.RolePrimary, "no replication thread is running"},
+		{"writable, two stopped channels", 0, [][]driver.Value{{"old", "db-03.corp.local", 3306, "No", "No", nil}, {"main", "db-01.corp.local", 3306, "No", "No", nil}}, cmdb.RolePrimary, "no replication thread is running"},
+		{"writable, unrecognized thread state", 0, [][]driver.Value{{"main", "db-01.corp.local", 3306, "", "", nil}}, cmdb.RolePrimary, "no replication thread is running"},
+		{"writable, io thread running", 0, [][]driver.Value{{"main", "db-01.corp.local", 3306, "Yes", "No", nil}}, cmdb.RoleReplica, "writable replica"},
+		{"writable, sql thread running", 0, [][]driver.Value{{"main", "db-01.corp.local", 3306, "No", "Yes", nil}}, cmdb.RoleReplica, "writable replica"},
+		{"writable, io thread connecting", 0, [][]driver.Value{{"main", "db-01.corp.local", 3306, "Connecting", "No", nil}}, cmdb.RoleReplica, "writable replica"},
+		{"writable, stopped and running channel", 0, [][]driver.Value{{"old", "db-03.corp.local", 3306, "No", "No", nil}, {"main", "db-01.corp.local", 3306, "Yes", "Yes", 0}}, cmdb.RoleReplica, "writable replica"},
+		{"read-only, threads running", 1, [][]driver.Value{{"main", "db-01.corp.local", 3306, "Yes", "Yes", 0}}, cmdb.RoleReplica, ""},
+		{"read-only, threads stopped", 1, [][]driver.Value{{"main", "db-01.corp.local", 3306, "No", "No", nil}}, cmdb.RoleReplica, "no active replication channel"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			db, mock, err := sqlmock.New()
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer db.Close()
+
+			mock.ExpectQuery("SELECT VERSION").
+				WillReturnRows(sqlmock.NewRows([]string{"VERSION()", "@@read_only", "@@wsrep_on", "@performance_schema", "@@userstat"}).
+					AddRow("11.4.12-MariaDB", tc.readOnly, 0, 1, 1))
+			status := sqlmock.NewRows(statusCols)
+			for _, ch := range tc.channels {
+				status.AddRow(ch...)
+			}
+			mock.ExpectQuery("SHOW ALL REPLICAS STATUS").WillReturnRows(status)
+
+			res, err := Probe(context.Background(), db, cmdb.ModePrimaryReplica, 3000, 100)
+			if err != nil {
+				t.Fatalf("unexpected err: %v", err)
+			}
+			if res.LiveRole != tc.wantRole {
+				t.Fatalf("expected %s, got %s (warnings=%v)", tc.wantRole, res.LiveRole, res.Warnings)
+			}
+			if tc.wantWarn == "" {
+				if len(res.Warnings) != 0 {
+					t.Fatalf("expected no warnings, got %v", res.Warnings)
+				}
+			} else if len(res.Warnings) != 1 || !strings.Contains(res.Warnings[0], tc.wantWarn) {
+				t.Fatalf("expected warning containing %q, got %v", tc.wantWarn, res.Warnings)
+			}
+			if err := mock.ExpectationsWereMet(); err != nil {
+				t.Fatal(err)
+			}
+		})
 	}
 }
