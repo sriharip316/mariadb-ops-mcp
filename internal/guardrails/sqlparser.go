@@ -3,6 +3,7 @@ package guardrails
 import (
 	"fmt"
 	"regexp"
+	"strconv"
 	"strings"
 
 	"github.com/pingcap/tidb/pkg/parser"
@@ -14,19 +15,8 @@ import (
 
 var intoFileClauseRegex = regexp.MustCompile(`(?i)\bINTO\s+(OUTFILE|DUMPFILE|@)`)
 
-var blockedFunctions = map[string]struct{}{
-	"sleep":        {},
-	"benchmark":    {},
-	"get_lock":     {},
-	"release_lock": {},
-	"is_free_lock": {},
-	"is_used_lock": {},
-	"load_file":    {},
-	"sys_exec":     {},
-}
-
 // ValidateExplainSQL enforces the strict SQL AST allowlist for explain_query (§4.2)
-// without touching MariaDB.
+// without touching MariaDB. Function calls must additionally satisfy the rules in sqlfunctions.go.
 func ValidateExplainSQL(sqlText string, maxSQLBytes int) error {
 	trimmed := strings.TrimSpace(sqlText)
 	if trimmed == "" {
@@ -63,7 +53,7 @@ func ValidateExplainSQL(sqlText string, maxSQLBytes int) error {
 		return envelope.NewToolError(envelope.ErrGuardrailBlocked, fmt.Sprintf("statement type %T is not allowed; only SELECT or set operations are permitted", root), nil)
 	}
 
-	v := &explainVisitor{}
+	v := &explainVisitor{nonStrict: nonStrictFunctionNames(sqlText)}
 	root.Accept(v)
 	if v.err != nil {
 		return v.err
@@ -73,6 +63,12 @@ func ValidateExplainSQL(sqlText string, maxSQLBytes int) error {
 
 type explainVisitor struct {
 	err error
+	// nonStrict holds the names of calls written as `name`(, `name` ( or name ( instead of name(.
+	nonStrict map[string]struct{}
+}
+
+func (v *explainVisitor) block(format string, args ...any) {
+	v.err = envelope.NewToolError(envelope.ErrGuardrailBlocked, fmt.Sprintf(format, args...), nil)
 }
 
 func (v *explainVisitor) Enter(n ast.Node) (ast.Node, bool) {
@@ -95,11 +91,11 @@ func (v *explainVisitor) Enter(n ast.Node) (ast.Node, bool) {
 			return n, true
 		}
 	case *ast.FuncCallExpr:
-		fn := strings.ToLower(node.FnName.L)
-		if _, blocked := blockedFunctions[fn]; blocked {
-			v.err = envelope.NewToolError(envelope.ErrGuardrailBlocked, fmt.Sprintf("function %s() is blocked", strings.ToUpper(fn)), nil)
-			return n, true
-		}
+		v.checkFunction(node.Schema.L, node.FnName.L, len(node.Args), scalarFunctions)
+	case *ast.AggregateFuncExpr:
+		v.checkFunction("", strings.ToLower(node.F), len(node.Args), aggregateFunctions)
+	case *ast.WindowFuncExpr:
+		v.checkFunction("", strings.ToLower(node.Name), len(node.Args), windowFunctions, aggregateFunctions)
 	case *ast.VariableExpr:
 		if !node.IsSystem && node.Value != nil {
 			v.err = envelope.NewToolError(envelope.ErrGuardrailBlocked, "user variable assignments are blocked", nil)
@@ -116,6 +112,167 @@ func (v *explainVisitor) Enter(n ast.Node) (ast.Node, bool) {
 
 func (v *explainVisitor) Leave(n ast.Node) (ast.Node, bool) {
 	return n, v.err == nil
+}
+
+// parserNameAsWritten maps parser-internal function names back to the name as it appears in the SQL,
+// for the written-form check.
+var parserNameAsWritten = map[string]string{
+	"char_func":   "char",
+	"insert_func": "insert",
+}
+
+// checkFunction applies the explain_query function rules (§4.2) to one call. allowed are the name
+// tables valid for the node type the call was found in.
+func (v *explainVisitor) checkFunction(schema, name string, argc int, allowed ...map[string]struct{}) {
+	if schema != "" {
+		v.block("schema-qualified function call %s.%s() is blocked; explain_query only permits unqualified built-in functions", schema, name)
+		return
+	}
+	written := name
+	if alias, ok := parserNameAsWritten[name]; ok {
+		written = alias
+	}
+	if _, bad := v.nonStrict[written]; bad {
+		v.block("function %s() must be written as %s( with no whitespace, comment or backtick between the name and the parenthesis", strings.ToUpper(written), strings.ToUpper(written))
+		return
+	}
+	permitted := false
+	for _, set := range allowed {
+		if _, ok := set[name]; ok {
+			permitted = true
+			break
+		}
+	}
+	if !permitted {
+		v.block("function %s() is not allowed; explain_query only permits pure MariaDB built-in functions", strings.ToUpper(written))
+		return
+	}
+	if arity, ctor := constructorArity[name]; ctor && (argc < arity[0] || (arity[1] >= 0 && argc > arity[1])) {
+		v.block("geometry constructor %s() takes %s argument(s), got %d", strings.ToUpper(written), arityText(arity), argc)
+	}
+}
+
+func arityText(arity [2]int) string {
+	if arity[0] == arity[1] {
+		return strconv.Itoa(arity[0])
+	}
+	if arity[0] == 1 && arity[1] < 0 {
+		return "at least 1"
+	}
+	return fmt.Sprintf("%d to %d", arity[0], arity[1])
+}
+
+// nonStrictFunctionNames returns the lower-cased names of the function calls in sqlText that are not
+// written strictly as name(...): a backtick-quoted name, or a name separated from its parenthesis by
+// whitespace or a comment. It only reports candidates; the visitor rejects one when the AST holds a
+// function of that name, so identifiers that are not calls (e.g. a CTE column list) do not match.
+func nonStrictFunctionNames(sqlText string) map[string]struct{} {
+	var names map[string]struct{}
+	add := func(name string) {
+		if names == nil {
+			names = make(map[string]struct{})
+		}
+		names[strings.ToLower(name)] = struct{}{}
+	}
+	i, n := 0, len(sqlText)
+	for i < n {
+		switch c := sqlText[i]; {
+		case c == '\'' || c == '"':
+			i = skipQuoted(sqlText, i)
+		case c == '`':
+			end := skipQuoted(sqlText, i)
+			if end > i+2 && parenAfterGap(sqlText, end) {
+				add(sqlText[i+1 : end-1])
+			}
+			i = end
+		case isIdentStart(c):
+			j := i + 1
+			for j < n && isIdentPart(sqlText[j]) {
+				j++
+			}
+			if (j >= n || sqlText[j] != '(') && parenAfterGap(sqlText, j) {
+				add(sqlText[i:j])
+			}
+			i = j
+		default:
+			if end := commentEnd(sqlText, i); end > i {
+				i = end
+			} else {
+				i++
+			}
+		}
+	}
+	return names
+}
+
+func isIdentStart(c byte) bool {
+	return c == '_' || c == '$' || c >= 0x80 || (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z')
+}
+
+func isIdentPart(c byte) bool {
+	return isIdentStart(c) || (c >= '0' && c <= '9')
+}
+
+// skipQuoted returns the index just past the token that starts with a quote at sqlText[i]: a string
+// literal for ' and " (backslash escapes and doubled quotes), or a quoted identifier for `.
+func skipQuoted(sqlText string, i int) int {
+	quote := sqlText[i]
+	n := len(sqlText)
+	for i++; i < n; i++ {
+		switch {
+		case sqlText[i] == '\\' && quote != '`' && i+1 < n:
+			i++
+		case sqlText[i] == quote:
+			if i+1 < n && sqlText[i+1] == quote {
+				i++
+			} else {
+				return i + 1
+			}
+		}
+	}
+	return n
+}
+
+// commentEnd returns the index just past the comment starting at sqlText[i], or i when there is none.
+// A line comment needs whitespace or a control character after "--", as in MariaDB.
+func commentEnd(sqlText string, i int) int {
+	n := len(sqlText)
+	switch {
+	case sqlText[i] == '#':
+	case sqlText[i] == '-' && i+1 < n && sqlText[i+1] == '-' && (i+2 >= n || sqlText[i+2] <= ' '):
+	case sqlText[i] == '/' && i+1 < n && sqlText[i+1] == '*':
+		for i += 2; i+1 < n; i++ {
+			if sqlText[i] == '*' && sqlText[i+1] == '/' {
+				return i + 2
+			}
+		}
+		return n
+	default:
+		return i
+	}
+	for i < n && sqlText[i] != '\n' {
+		i++
+	}
+	return i
+}
+
+// parenAfterGap reports whether an opening parenthesis follows sqlText[i:] once whitespace and
+// comments are skipped.
+func parenAfterGap(sqlText string, i int) bool {
+	n := len(sqlText)
+	for i < n {
+		switch {
+		case sqlText[i] <= ' ':
+			i++
+		default:
+			if end := commentEnd(sqlText, i); end > i {
+				i = end
+				continue
+			}
+			return sqlText[i] == '('
+		}
+	}
+	return false
 }
 
 // hasConditionalComment scans SQL outside string/identifier quotes and line comments
